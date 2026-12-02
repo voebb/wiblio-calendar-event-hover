@@ -1,4 +1,4 @@
-# Calendar event hover
+# Wiblio calendar event hover
 
 A Discourse theme component that opens the existing event popover when a mouse
 enters a calendar event. Requires the `discourse-calendar` plugin and post events.
@@ -17,15 +17,15 @@ tooltip and navigation behavior.
 
 ## Installation
 
-Install the component archive through **Admin > Appearance > Themes & components**
-and attach it to each theme that should use hover previews. For local development,
-run `discourse_theme watch .` in this directory, create a new component, and attach
-it to the parent theme. No server restart is required.
+Install from the [Git repository](https://github.com/voebb/wiblio-calendar-event-hover)
+or upload the component archive through **Admin > Appearance > Themes & components**.
+Attach it to each theme that should use hover previews. For local development,
+run `discourse_theme watch .` in this directory and select the component to sync.
+No server restart is required.
 
-This component has not been published to a remote repository. Install and attach
-it separately when upgrading Wiblio from the inline implementation. Remove the
-old `calendar-event-hover.js` initializer from the parent theme to avoid applying
-the extension twice.
+When upgrading Wiblio from the inline implementation, check that the component
+is included. Remove the old `calendar-event-hover.js` initializer from the parent
+theme to avoid applying the extension twice.
 
 ## Development
 
@@ -45,5 +45,5 @@ After importing the component into a local Discourse instance with the calendar
 plugin enabled, run its browser tests from the Discourse root:
 
 ```sh
-bin/qunit --qunit-path /theme-qunit --theme-name calendar-event-hover
+bin/qunit --qunit-path /theme-qunit --theme-name wiblio-calendar-event-hover
 ```
