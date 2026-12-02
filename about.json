@@ -1,0 +1,9 @@
+{
+  "name": "calendar-event-hover",
+  "component": true,
+  "authors": "enstef",
+  "theme_version": "1.0.0",
+  "tests": {
+    "requiredPlugins": ["discourse-calendar"]
+  }
+}

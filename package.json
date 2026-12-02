@@ -1,0 +1,21 @@
+{
+  "private": true,
+  "devDependencies": {
+    "@discourse/lint-configs": "2.37.2",
+    "ember-template-lint": "7.9.3",
+    "eslint": "9.39.2",
+    "prettier": "3.8.0"
+  },
+  "scripts": {
+    "lint": "pnpm lint:js && pnpm lint:hbs && pnpm lint:prettier",
+    "lint:fix": "pnpm lint:js --fix && pnpm lint:hbs --fix && pnpm prettier . --write",
+    "lint:js": "eslint javascripts test --cache",
+    "lint:hbs": "ember-template-lint \"javascripts/**/*.gjs\" --no-error-on-unmatched-pattern",
+    "lint:prettier": "prettier . --check"
+  },
+  "engines": {
+    "node": ">= 22",
+    "pnpm": "^10"
+  },
+  "packageManager": "pnpm@10.28.0"
+}
