@@ -1,9 +1,18 @@
-import { click, find, triggerEvent, visit } from "@ember/test-helpers";
+import {
+  click,
+  find,
+  focus,
+  settled,
+  triggerEvent,
+  visit,
+} from "@ember/test-helpers";
 import { test } from "qunit";
 import sinon from "sinon";
 import { acceptance } from "discourse/tests/helpers/qunit-helpers";
 
-const EVENT_SELECTOR = ".fc-event[href='/t/-/18449/1']";
+const EVENT_IDS = [18449, 18450, 18451];
+const eventSelector = (topicId) => `.fc-event[href='/t/-/${topicId}/1']`;
+const EVENT_SELECTOR = eventSelector(EVENT_IDS[0]);
 const HOVER_QUERY = "(hover: hover) and (pointer: fine)";
 
 acceptance("Calendar event hover", function (needs) {
@@ -12,6 +21,7 @@ acceptance("Calendar event hover", function (needs) {
   needs.user();
   needs.settings({
     calendar_enabled: true,
+    discourse_events_enabled: true,
     discourse_post_event_enabled: true,
     events_calendar_categories: "1",
     calendar_categories: "",
@@ -40,43 +50,42 @@ acceptance("Calendar event hover", function (needs) {
   });
 
   needs.pretender((server, helper) => {
-    const event = () => ({
-      id: 67501,
-      name: "An event to preview",
-      starts_at: moment().add(1, "day").startOf("day").toISOString(),
-      ends_at: moment()
-        .add(1, "day")
-        .startOf("day")
-        .add(1, "hour")
-        .toISOString(),
-      occurrences: [
-        {
-          starts_at: moment().add(1, "day").startOf("day").toISOString(),
-          ends_at: moment()
-            .add(1, "day")
-            .startOf("day")
-            .add(1, "hour")
-            .toISOString(),
+    const events = EVENT_IDS.map((topicId, index) => {
+      const id = 67501 + index;
+      const name = `Event ${index + 1} to preview`;
+      const start = moment().add(1, "day").startOf("day").add(index, "hours");
+      const startsAt = start.toISOString();
+      const endsAt = start.clone().add(1, "hour").toISOString();
+
+      return {
+        id,
+        name,
+        starts_at: startsAt,
+        ends_at: endsAt,
+        occurrences: [{ starts_at: startsAt, ends_at: endsAt }],
+        timezone: "UTC",
+        creator: { id: 1, username: "admin", name: "Admin" },
+        status: "public",
+        should_display_invitees: false,
+        post: {
+          id,
+          post_number: 1,
+          url: `/t/event/${topicId}/1`,
+          topic: { id: topicId, title: name },
         },
-      ],
-      timezone: "UTC",
-      creator: { id: 1, username: "admin", name: "Admin" },
-      status: "public",
-      should_display_invitees: false,
-      post: {
-        id: 67501,
-        post_number: 1,
-        url: "/t/event/18449/1",
-        topic: { id: 18449, title: "An event to preview" },
-      },
+      };
     });
 
     server.get("/discourse-post-event/events", () =>
-      helper.response({ events: [{ ...event(), creator: null }] })
+      helper.response({
+        events: events.map((event) => ({ ...event, creator: null })),
+      })
     );
-    server.get("/discourse-post-event/events/:id", () => {
+    server.get("/discourse-post-event/events/:id", ({ params }) => {
       previewRequests++;
-      return helper.response({ event: event() });
+      return helper.response({
+        event: events.find((event) => event.id === Number(params.id)),
+      });
     });
   });
 
@@ -102,6 +111,44 @@ acceptance("Calendar event hover", function (needs) {
       );
   });
 
+  test("rapidly entering three events keeps the last preview dismissible", async function (assert) {
+    await visit("/c/bug/1");
+
+    for (const id of EVENT_IDS) {
+      this.hoveredElement = find(eventSelector(id));
+      this.hoveredElement.dispatchEvent(
+        new MouseEvent("mouseover", { bubbles: true })
+      );
+    }
+    await settled();
+
+    assert.dom(".discourse-post-event").hasTextContaining("Event 3 to preview");
+
+    const lastEvent = this.hoveredElement;
+    this.hoveredElement = undefined;
+    await triggerEvent(lastEvent, "mouseout");
+    assert.dom(".discourse-post-event").doesNotExist();
+  });
+
+  test("navigating away from an open preview destroys the calendar and menu", async function (assert) {
+    await visit("/c/bug/1");
+    this.hoveredElement = find(EVENT_SELECTOR);
+    await triggerEvent(this.hoveredElement, "mouseover");
+    assert.dom(".discourse-post-event").exists();
+
+    this.hoveredElement = undefined;
+    await visit("/latest");
+    assert.dom("#category-events-calendar .fc").doesNotExist();
+    assert.dom(".discourse-post-event").doesNotExist();
+
+    await visit("/c/bug/1");
+    this.hoveredElement = find(EVENT_SELECTOR);
+    await triggerEvent(this.hoveredElement, "mouseover");
+    assert
+      .dom(".discourse-post-event")
+      .exists("a new calendar can open a preview");
+  });
+
   test("devices without a fine hover pointer keep click previews", async function (assert) {
     this.hasHover = false;
     await visit("/c/bug/1");
@@ -119,7 +166,7 @@ acceptance("Calendar event hover", function (needs) {
       .exists("click does not navigate away");
   });
 
-  test("the preview stays open over More options and closes after leaving", async function (assert) {
+  test("the preview stays open while the pointer or focus is in the menu family", async function (assert) {
     await visit("/c/bug/1");
     this.hoveredElement = find(EVENT_SELECTOR);
     await triggerEvent(this.hoveredElement, "mouseover");
@@ -150,10 +197,18 @@ acceptance("Calendar event hover", function (needs) {
       .dom(".discourse-post-event")
       .exists("the pointer can return to the preview");
 
+    await focus(".discourse-post-event .more-dropdown");
     this.hoveredElement = undefined;
     await triggerEvent(preview, "mouseout");
     assert
       .dom(".discourse-post-event")
-      .doesNotExist("the preview closes after leaving the menu family");
+      .exists("the preview remains open while its action has keyboard focus");
+
+    await focus(eventSelector(EVENT_IDS[1]));
+    assert
+      .dom(".discourse-post-event")
+      .doesNotExist(
+        "the preview closes after focus also leaves the menu family"
+      );
   });
 });

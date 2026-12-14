@@ -1,7 +1,8 @@
 # Wiblio calendar event hover
 
 A Discourse theme component that opens the existing event popover when a mouse
-enters a calendar event. Requires the `discourse-calendar` plugin and post events.
+enters a calendar event. Requires post events from Discourse’s bundled `discourse-events` plugin
+(called `discourse-calendar` in older Discourse releases).
 Works with Foundation and Wiblio; zlb-community and Wiblio are not dependencies.
 If the calendar component is absent, the initializer does nothing.
 
@@ -41,6 +42,8 @@ options. Verify hover, crossing into the popover, moving rapidly between events,
 click, touch, keyboard opening, and navigating away after calendar plugin updates.
 
 Install development dependencies with `pnpm install`, then run `pnpm lint`.
+Run `pnpm test` to exercise the
+positioning races and cleanup without starting Discourse.
 After importing the component into a local Discourse instance with the calendar
 plugin enabled, run its browser tests from the Discourse root:
 

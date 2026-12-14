@@ -5,29 +5,40 @@ import { updatePosition } from "discourse/float-kit/lib/update-position";
 import { apiInitializer } from "discourse/lib/api";
 import discourseLater from "discourse/lib/later";
 
-function dismissOnMouseLeave(element, menu, menuService) {
-  const content = menu.content;
-  let closeTimer;
+function menuTargets(content, menuService, anchor) {
+  const targets = new Set([content]);
+  if (anchor) {
+    targets.add(anchor);
+  }
 
-  const hoverTargets = () => {
-    const targets = new Set([element, content]);
-
-    // Submenus are portalled outside their parent's content.
-    for (const target of targets) {
-      for (const child of menuService.registeredMenus) {
-        if (
-          child.expanded &&
-          child.triggerElement &&
-          child.content &&
-          target.contains(child.triggerElement)
-        ) {
-          targets.add(child.content);
-        }
+  // Submenus are portalled outside their parent's content.
+  for (const target of targets) {
+    for (const child of menuService.registeredMenus) {
+      // Older versions expose the DOM element directly on the trigger.
+      const trigger = child.triggerElement ?? child.trigger;
+      if (
+        child.expanded &&
+        trigger instanceof Element &&
+        child.content &&
+        target.contains(trigger)
+      ) {
+        targets.add(child.content);
       }
     }
+  }
 
-    return [...targets];
-  };
+  return [...targets];
+}
+
+function hasFocus(targets) {
+  const focused = document.activeElement;
+  return focused && targets.some((target) => target.contains(focused));
+}
+
+function dismissOnMouseLeave(element, menu, menuService) {
+  const content = menu.content;
+  const hoverTargets = () => menuTargets(content, menuService, element);
+  let closeTimer;
 
   const cancelClose = () => {
     cancel(closeTimer);
@@ -40,7 +51,12 @@ function dismissOnMouseLeave(element, menu, menuService) {
 
     closeTimer = discourseLater(() => {
       closeTimer = undefined;
-      if (!hoverTargets().some((target) => target.matches(":hover"))) {
+      const targets = hoverTargets();
+      if (
+        menu.expanded &&
+        !hasFocus(targets) &&
+        !targets.some((target) => target.matches(":hover"))
+      ) {
         menu.close({ focusTrigger: false });
       }
     }, 150);
@@ -54,20 +70,32 @@ function dismissOnMouseLeave(element, menu, menuService) {
     }
   };
 
+  const onFocusOut = (event) => {
+    if (hoverTargets().some((target) => target.contains(event.target))) {
+      scheduleClose();
+    }
+  };
+
+  document.addEventListener("focusout", onFocusOut);
   document.addEventListener("mouseover", onMouseOver);
   document.addEventListener("mouseout", scheduleClose);
 
+  const onClose = menu.options.onClose;
+  const closePreview = (...args) => {
+    cleanup();
+    return onClose?.apply(menu.options, args);
+  };
   const cleanup = () => {
     cancelClose();
+    document.removeEventListener("focusout", onFocusOut);
     document.removeEventListener("mouseover", onMouseOver);
     document.removeEventListener("mouseout", scheduleClose);
+    if (menu.options.onClose === closePreview) {
+      menu.options.onClose = onClose;
+    }
   };
 
-  const onClose = menu.options.onClose;
-  menu.options.onClose = () => {
-    cleanup();
-    return onClose?.();
-  };
+  menu.options.onClose = closePreview;
 
   // The pointer may have left while the menu was rendering.
   scheduleClose();
@@ -90,42 +118,79 @@ export default apiInitializer((api) => {
 
           const onMouseEnter = this.calendar.getOption("eventMouseEnter");
           const onClick = this.calendar.getOption("eventClick");
-          let cleanup = () => {};
+          let cleanup;
+          let hoverRequest = 0;
+          let openingPreview;
 
-          registerDestructor(this, () => cleanup());
+          const clearPreview = () => {
+            hoverRequest++;
+            cleanup?.();
+            cleanup = undefined;
+          };
+          registerDestructor(this, clearPreview);
 
-          const openEvent = async (info, fromHover = false) => {
-            const mouseOpened = fromHover || info.el.matches(":hover");
-            cleanup();
-            await onClick(info);
+          const openPreview = async (info) => {
+            clearPreview();
+            const request = hoverRequest;
+            const isCurrentRequest = () =>
+              request === hoverRequest &&
+              !this.isDestroying &&
+              !this.isDestroyed;
+
+            // Let the calendar finish opening its menu before starting another.
+            const previousOpen = openingPreview;
+            if (previousOpen) {
+              await previousOpen.catch(() => {});
+            }
+            if (!isCurrentRequest()) {
+              return;
+            }
+
+            const open = onClick(info);
+            openingPreview = open;
+            try {
+              await open;
+            } finally {
+              if (openingPreview === open) {
+                openingPreview = undefined;
+              }
+            }
 
             const menu = this.activeMenu;
-            if (
-              !this.isDestroying &&
-              !this.isDestroyed &&
+            const content = menu?.content;
+            const isCurrent = () =>
+              isCurrentRequest() &&
+              this.activeMenu === menu &&
               menu?.expanded &&
-              menu.content &&
-              menu.options.data.event === info.event.extendedProps.postEvent &&
-              window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
-              mouseOpened
-            ) {
-              if (fromHover) {
-                Object.assign(menu.options, {
-                  placement: "bottom-start",
-                  fallbackPlacements: ["top-start"],
-                  offset: 0,
-                  // Shifting toward the viewport must not cross the event anchor.
-                  crossAxisShift: false,
-                  constrainHeightToViewport: true,
-                });
-                await updatePosition(menu.trigger, menu.content, menu.options);
-              }
+              content &&
+              menu.content === content;
 
+            if (
+              !isCurrent() ||
+              menu.options.data.event !== info.event.extendedProps.postEvent
+            ) {
+              return;
+            }
+
+            Object.assign(menu.options, {
+              placement: "bottom-start",
+              fallbackPlacements: ["top-start"],
+              offset: 0,
+              // Shifting toward the viewport must not cross the event anchor.
+              crossAxisShift: false,
+              constrainHeightToViewport: true,
+            });
+            await updatePosition(menu.trigger, content, menu.options);
+
+            if (isCurrent()) {
               cleanup = dismissOnMouseLeave(info.el, menu, this.menu);
             }
           };
 
-          this.calendar.setOption("eventClick", (info) => openEvent(info));
+          this.calendar.setOption("eventClick", (info) => {
+            clearPreview();
+            return onClick(info);
+          });
 
           this.calendar.setOption("eventMouseEnter", (info) => {
             const { postEvent } = info.event.extendedProps;
@@ -137,14 +202,17 @@ export default apiInitializer((api) => {
               return onMouseEnter?.(info);
             }
 
+            const menu = this.activeMenu;
             if (
-              this.activeMenu?.expanded &&
-              this.activeMenu.options.data.event === postEvent
+              menu?.expanded &&
+              (menu.options.data.event === postEvent ||
+                (menu.content &&
+                  hasFocus(menuTargets(menu.content, this.menu))))
             ) {
               return;
             }
 
-            return openEvent(info, true);
+            return openPreview(info);
           });
         }
       },

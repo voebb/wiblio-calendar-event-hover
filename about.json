@@ -4,6 +4,6 @@
   "authors": "enstef",
   "theme_version": "1.0.0",
   "tests": {
-    "requiredPlugins": ["discourse-calendar"]
+    "requiredPlugins": ["discourse-events", "discourse-calendar"]
   }
 }
