@@ -111,6 +111,46 @@ acceptance("Calendar event hover", function (needs) {
       );
   });
 
+  test("passing over an event does not fetch its details", async function (assert) {
+    await visit("/c/bug/1");
+    const event = find(EVENT_SELECTOR);
+    this.hoveredElement = event;
+    event.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    this.hoveredElement = undefined;
+    event.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    await settled();
+
+    assert.strictEqual(
+      previewRequests,
+      0,
+      "a passing pointer makes no request"
+    );
+    assert.dom(".discourse-post-event").doesNotExist("no preview appears");
+  });
+
+  test("clicking the hovered event keeps the same preview open", async function (assert) {
+    await visit("/c/bug/1");
+    this.hoveredElement = find(EVENT_SELECTOR);
+    await triggerEvent(this.hoveredElement, "mouseover");
+    const preview = find(".discourse-post-event");
+    assert.ok(preview, "hover opens the preview");
+
+    await triggerEvent(this.hoveredElement, "pointerdown");
+    await click(this.hoveredElement);
+    this.hoveredElement = undefined;
+    await triggerEvent(find(EVENT_SELECTOR), "mouseout");
+
+    assert.strictEqual(previewRequests, 1, "click reuses the loaded details");
+    assert.strictEqual(
+      find(".discourse-post-event"),
+      preview,
+      "the preview stays mounted"
+    );
+    assert
+      .dom("#category-events-calendar")
+      .exists("click keeps the calendar open");
+  });
+
   test("rapidly entering three events keeps the last preview dismissible", async function (assert) {
     await visit("/c/bug/1");
 
@@ -122,6 +162,7 @@ acceptance("Calendar event hover", function (needs) {
     }
     await settled();
 
+    assert.strictEqual(previewRequests, 1, "only the final event is requested");
     assert.dom(".discourse-post-event").hasTextContaining("Event 3 to preview");
 
     const lastEvent = this.hoveredElement;

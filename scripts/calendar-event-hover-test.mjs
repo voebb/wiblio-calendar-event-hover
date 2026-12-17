@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
@@ -13,7 +14,15 @@ const initializer = (await readFile(initializerPath, "utf8"))
   .replace(/^\s*@action\n/m, "\n")
   .replace("export default ", "");
 
-class Element {}
+class Element extends EventTarget {
+  matches() {
+    return false;
+  }
+
+  contains(node) {
+    return node === this;
+  }
+}
 
 function deferred() {
   let resolve;
@@ -23,11 +32,12 @@ function deferred() {
 
 async function setupCalendar() {
   const timers = new Set();
-  const addedListeners = [];
+  const requests = [];
   const optionHandlers = new Map([
     [
       "eventClick",
       ({ event }) => {
+        requests.push(event.extendedProps.postEvent.id);
         calendar.activeMenu = event.extendedProps.postEvent.menu;
       },
     ],
@@ -36,12 +46,6 @@ async function setupCalendar() {
   let destroy;
   let calendar;
   const document = new EventTarget();
-  const addEventListener = document.addEventListener.bind(document);
-  document.addEventListener = (name, listener) => {
-    addedListeners.push(name);
-    addEventListener(name, listener);
-  };
-
   runInNewContext(initializer, {
     apiInitializer(initialize) {
       initialize({
@@ -68,6 +72,7 @@ async function setupCalendar() {
       return callback;
     },
     document,
+    AbortController,
     Element,
     registerDestructor(_calendar, callback) {
       destroy = () => {
@@ -82,26 +87,29 @@ async function setupCalendar() {
 
   return {
     activeMenu: () => calendar.activeMenu,
-    addedListeners,
     destroy,
     menus,
-    open: optionHandlers.get("eventMouseEnter"),
+    requests,
+    enter: optionHandlers.get("eventMouseEnter"),
+    open(info) {
+      this.enter(info);
+      return this.runTimers();
+    },
     click: optionHandlers.get("eventClick"),
-    leave: () => document.dispatchEvent(new Event("mouseout")),
+    leave(element = calendar.activeMenu.content) {
+      element.dispatchEvent(new Event("mouseout"));
+    },
     setFocus(element) {
       document.activeElement = element;
     },
     leaveFocus(element) {
       document.activeElement = undefined;
-      const event = new Event("focusout");
-      Object.defineProperty(event, "target", { value: element });
-      document.dispatchEvent(event);
+      element.dispatchEvent(new Event("focusout"));
     },
     runTimers() {
-      for (const callback of [...timers]) {
-        timers.delete(callback);
-        callback();
-      }
+      const pending = [...timers];
+      timers.clear();
+      return Promise.all(pending.map((callback) => callback()));
     },
   };
 }
@@ -109,10 +117,10 @@ async function setupCalendar() {
 function eventInfo(id) {
   const position = deferred();
   const postEvent = { id };
-  const el = { position, matches: () => true, contains: () => false };
+  const el = Object.assign(new Element(), { position, matches: () => true });
   const menu = {
     expanded: true,
-    content: { matches: () => false },
+    content: new Element(),
     trigger: el,
     options: { data: { event: postEvent } },
     close() {
@@ -124,9 +132,78 @@ function eventInfo(id) {
   return {
     position,
     menu,
-    info: { el, event: { extendedProps: { postEvent } } },
+    info: {
+      el,
+      event: { extendedProps: { postEvent } },
+      jsEvent: new Event("click", { cancelable: true }),
+    },
   };
 }
+
+function assertDetached({ info, menu }) {
+  assert.equal(getEventListeners(info.el, "pointerdown").length, 0);
+  for (const target of [info.el, menu.content]) {
+    assert.equal(getEventListeners(target, "mouseout").length, 0);
+    assert.equal(getEventListeners(target, "focusout").length, 0);
+  }
+}
+
+test("moving past an event does not open its menu", async () => {
+  const calendar = await setupCalendar();
+  const { info, position } = eventInfo(1);
+  position.resolve();
+  calendar.enter(info);
+  info.el.matches = () => false;
+  await calendar.runTimers();
+  assert.deepEqual(calendar.requests, []);
+});
+
+test("click before the delay opens immediately and cancels hover", async () => {
+  const calendar = await setupCalendar();
+  const { info, position } = eventInfo(1);
+  position.resolve();
+  calendar.enter(info);
+  await calendar.click(info);
+  assert.deepEqual(calendar.requests, [1]);
+  await calendar.runTimers();
+  assert.deepEqual(calendar.requests, [1]);
+});
+
+test("click pins the hover preview without reopening it", async () => {
+  const calendar = await setupCalendar();
+  const { info, menu, position } = eventInfo(1);
+  position.resolve();
+  await calendar.open(info);
+  await calendar.click(info);
+  info.el.matches = () => false;
+  calendar.leave();
+  await calendar.runTimers();
+  assert.deepEqual(calendar.requests, [1]);
+  assert.equal(info.jsEvent.defaultPrevented, true);
+  assertDetached({ info, menu });
+  assert.equal(menu.expanded, true);
+});
+
+test("a dismissed preview does not consume the next click", async () => {
+  const calendar = await setupCalendar();
+  const { info, menu } = eventInfo(1);
+  const opening = calendar.open(info);
+  menu.close();
+  await opening;
+  await calendar.click(info);
+  assert.deepEqual(calendar.requests, [1, 1]);
+  assertDetached({ info, menu });
+});
+
+test("destroying the calendar cancels a pending preview", async () => {
+  const calendar = await setupCalendar();
+  const { info, position } = eventInfo(1);
+  position.resolve();
+  calendar.enter(info);
+  calendar.destroy();
+  await calendar.runTimers();
+  assert.deepEqual(calendar.requests, []);
+});
 
 for (const count of [2, 3]) {
   test(`rapid switching across ${count} events keeps the latest menu's cleanup`, async () => {
@@ -151,12 +228,13 @@ for (const count of [2, 3]) {
     }
     await Promise.all(opening);
 
-    assert.deepEqual(
-      calendar.addedListeners.filter((name) => name.startsWith("mouse")),
-      ["mouseover", "mouseout"]
-    );
+    for (const previous of events.slice(0, -1)) {
+      assertDetached(previous);
+    }
+    assert.equal(getEventListeners(current.menu.content, "mouseout").length, 1);
     current.info.el.matches = () => false;
     calendar.destroy();
+    assertDetached(current);
     calendar.runTimers();
     calendar.leave();
     calendar.runTimers();
@@ -172,18 +250,18 @@ test("a menu closed while positioning adds no listeners", async () => {
   menu.close();
   position.resolve();
   await opened;
-  assert.deepEqual(calendar.addedListeners, []);
+  assertDetached({ info, menu });
 });
 
 test("tearing down the calendar cancels a hover still positioning", async () => {
   const calendar = await setupCalendar();
-  const { info, position } = eventInfo(1);
+  const { info, position, menu } = eventInfo(1);
   const opened = calendar.open(info);
   await Promise.resolve();
   calendar.destroy();
   position.resolve();
   await opened;
-  assert.deepEqual(calendar.addedListeners, []);
+  assertDetached({ info, menu });
 });
 
 test("click delegates opening without mouse-leave dismissal", async () => {
@@ -196,7 +274,8 @@ test("click delegates opening without mouse-leave dismissal", async () => {
   hover.position.resolve();
   await positioning;
   assert.equal(click.menu.expanded, true);
-  assert.deepEqual(calendar.addedListeners, []);
+  assertDetached(hover);
+  assertDetached(click);
 });
 
 for (const triggerProperty of ["triggerElement", "trigger"]) {
@@ -212,7 +291,7 @@ for (const triggerProperty of ["triggerElement", "trigger"]) {
     const submenu = {
       expanded: true,
       [triggerProperty]: submenuTrigger,
-      content: { matches: () => true, contains: () => false },
+      content: Object.assign(new Element(), { matches: () => true }),
     };
     calendar.menus.add(submenu);
 
@@ -222,7 +301,7 @@ for (const triggerProperty of ["triggerElement", "trigger"]) {
     assert.equal(menu.expanded, true);
 
     submenu.content.matches = () => false;
-    calendar.leave();
+    calendar.leave(submenu.content);
     calendar.runTimers();
     assert.equal(menu.expanded, false);
   });
@@ -238,13 +317,12 @@ test("leaving with the pointer keeps a preview open while its submenu owns focus
   const submenuTrigger = new Element();
   const submenuAction = new Element();
   menu.content.contains = (node) => node === submenuTrigger;
+  const content = new Element();
+  content.contains = (node) => node === submenuAction;
   calendar.menus.add({
     expanded: true,
     triggerElement: submenuTrigger,
-    content: {
-      contains: (node) => node === submenuAction,
-      matches: () => false,
-    },
+    content,
   });
   calendar.setFocus(submenuAction);
   info.el.matches = () => false;
@@ -256,7 +334,7 @@ test("leaving with the pointer keeps a preview open while its submenu owns focus
     "focus in a portalled submenu delays closing"
   );
 
-  calendar.leaveFocus(submenuAction);
+  calendar.leaveFocus(content);
   calendar.runTimers();
   assert.equal(menu.expanded, false, "closing resumes after focus leaves");
 });

@@ -35,71 +35,62 @@ function hasFocus(targets) {
   return focused && targets.some((target) => target.contains(focused));
 }
 
-function dismissOnMouseLeave(element, menu, menuService) {
-  const content = menu.content;
-  const hoverTargets = () => menuTargets(content, menuService, element);
-  let closeTimer;
+function watchPreview(element, menu, menuService) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer;
 
-  const cancelClose = () => {
-    cancel(closeTimer);
-    closeTimer = undefined;
-  };
-  const scheduleClose = () => {
-    if (closeTimer) {
+  function watch(target) {
+    target.addEventListener("mouseout", scheduleCheck, { signal });
+    target.addEventListener("focusout", scheduleCheck, { signal });
+  }
+
+  function scheduleCheck(event) {
+    if (event?.currentTarget.contains(event.relatedTarget)) {
       return;
     }
+    cancel(timer);
+    timer = discourseLater(() => {
+      if (!menu.expanded) {
+        return;
+      }
 
-    closeTimer = discourseLater(() => {
-      closeTimer = undefined;
-      const targets = hoverTargets();
+      const targets = menuTargets(menu.content, menuService, element);
       if (
-        menu.expanded &&
-        !hasFocus(targets) &&
-        !targets.some((target) => target.matches(":hover"))
+        hasFocus(targets) ||
+        targets.some((target) => target.matches(":hover"))
       ) {
+        // A submenu can appear after the preview has opened.
+        for (const target of targets) {
+          if (target !== element && target !== menu.content) {
+            watch(target);
+          }
+        }
+      } else {
         menu.close({ focusTrigger: false });
       }
     }, 150);
-  };
+  }
 
-  const onMouseOver = (event) => {
-    if (hoverTargets().some((target) => target.contains(event.target))) {
-      cancelClose();
-    } else {
-      scheduleClose();
-    }
-  };
-
-  const onFocusOut = (event) => {
-    if (hoverTargets().some((target) => target.contains(event.target))) {
-      scheduleClose();
-    }
-  };
-
-  document.addEventListener("focusout", onFocusOut);
-  document.addEventListener("mouseover", onMouseOver);
-  document.addEventListener("mouseout", scheduleClose);
-
+  watch(element);
+  watch(menu.content);
+  // The calendar uses a virtual trigger, so FloatKit sees this as an outside click.
+  element.addEventListener("pointerdown", (event) => event.stopPropagation(), {
+    signal,
+  });
   const onClose = menu.options.onClose;
-  const closePreview = (...args) => {
+  function cleanup() {
+    cancel(timer);
+    controller.abort();
+    menu.options.onClose = onClose;
+  }
+  menu.options.onClose = (...args) => {
     cleanup();
     return onClose?.apply(menu.options, args);
   };
-  const cleanup = () => {
-    cancelClose();
-    document.removeEventListener("focusout", onFocusOut);
-    document.removeEventListener("mouseover", onMouseOver);
-    document.removeEventListener("mouseout", scheduleClose);
-    if (menu.options.onClose === closePreview) {
-      menu.options.onClose = onClose;
-    }
-  };
 
-  menu.options.onClose = closePreview;
-
-  // The pointer may have left while the menu was rendering.
-  scheduleClose();
-
+  // The pointer may have left during rendering.
+  scheduleCheck();
   return cleanup;
 }
 
@@ -118,101 +109,82 @@ export default apiInitializer((api) => {
 
           const onMouseEnter = this.calendar.getOption("eventMouseEnter");
           const onClick = this.calendar.getOption("eventClick");
-          let cleanup;
-          let hoverRequest = 0;
-          let openingPreview;
+          let openTimer;
+          let preview;
 
-          const clearPreview = () => {
-            hoverRequest++;
-            cleanup?.();
-            cleanup = undefined;
-          };
+          function clearPreview() {
+            cancel(openTimer);
+            preview?.cleanup?.();
+            preview = undefined;
+          }
           registerDestructor(this, clearPreview);
 
           const openPreview = async (info) => {
-            clearPreview();
-            const request = hoverRequest;
-            const isCurrentRequest = () =>
-              request === hoverRequest &&
-              !this.isDestroying &&
-              !this.isDestroyed;
-
-            // Let the calendar finish opening its menu before starting another.
-            const previousOpen = openingPreview;
-            if (previousOpen) {
-              await previousOpen.catch(() => {});
-            }
-            if (!isCurrentRequest()) {
-              return;
-            }
-
-            const open = onClick(info);
-            openingPreview = open;
-            try {
-              await open;
-            } finally {
-              if (openingPreview === open) {
-                openingPreview = undefined;
-              }
-            }
-
-            const menu = this.activeMenu;
-            const content = menu?.content;
-            const isCurrent = () =>
-              isCurrentRequest() &&
-              this.activeMenu === menu &&
-              menu?.expanded &&
-              content &&
-              menu.content === content;
-
+            const postEvent = info.event.extendedProps.postEvent;
+            const active = this.activeMenu;
             if (
-              !isCurrent() ||
-              menu.options.data.event !== info.event.extendedProps.postEvent
+              !info.el.matches(":hover") ||
+              (active?.expanded &&
+                (active.options.data.event === postEvent ||
+                  (active.content &&
+                    hasFocus(menuTargets(active.content, this.menu)))))
             ) {
               return;
             }
 
+            clearPreview();
+            const request = { element: info.el, opening: true };
+            preview = request;
+            try {
+              await onClick(info);
+            } finally {
+              request.opening = false;
+            }
+
+            const menu = this.activeMenu;
+            if (
+              preview !== request ||
+              !menu?.expanded ||
+              !menu.content ||
+              menu.options.data.event !== postEvent
+            ) {
+              return;
+            }
+
+            request.menu = menu;
             Object.assign(menu.options, {
               placement: "bottom-start",
               fallbackPlacements: ["top-start"],
               offset: 0,
-              // Shifting toward the viewport must not cross the event anchor.
               crossAxisShift: false,
               constrainHeightToViewport: true,
             });
-            await updatePosition(menu.trigger, content, menu.options);
-
-            if (isCurrent()) {
-              cleanup = dismissOnMouseLeave(info.el, menu, this.menu);
-            }
+            request.cleanup = watchPreview(info.el, menu, this.menu);
+            await updatePosition(menu.trigger, menu.content, menu.options);
           };
 
           this.calendar.setOption("eventClick", (info) => {
+            const pin =
+              preview?.element === info.el &&
+              (preview.opening ||
+                (preview.menu === this.activeMenu && preview.menu?.expanded));
             clearPreview();
+            if (pin) {
+              info.jsEvent.preventDefault();
+              return;
+            }
             return onClick(info);
           });
 
           this.calendar.setOption("eventMouseEnter", (info) => {
-            const { postEvent } = info.event.extendedProps;
-
+            cancel(openTimer);
             if (
-              !postEvent?.id ||
+              !info.event.extendedProps.postEvent?.id ||
               !window.matchMedia("(hover: hover) and (pointer: fine)").matches
             ) {
               return onMouseEnter?.(info);
             }
-
-            const menu = this.activeMenu;
-            if (
-              menu?.expanded &&
-              (menu.options.data.event === postEvent ||
-                (menu.content &&
-                  hasFocus(menuTargets(menu.content, this.menu))))
-            ) {
-              return;
-            }
-
-            return openPreview(info);
+            openTimer = discourseLater(() => openPreview(info), 120);
           });
         }
       },
