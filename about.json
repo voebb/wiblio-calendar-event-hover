@@ -1,7 +1,7 @@
 {
-  "name": "wiblio-calendar-event-hover",
+  "name": "Wiblio Calendar Event Hover",
   "component": true,
-  "authors": "enstef",
+  "authors": "Wiblio",
   "theme_version": "1.0.0",
   "tests": {
     "requiredPlugins": ["discourse-events", "discourse-calendar"]
